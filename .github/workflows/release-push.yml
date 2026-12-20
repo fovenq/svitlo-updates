@@ -1,0 +1,86 @@
+name: Notify Android clients
+on:
+  release:
+    types: [published]
+  workflow_dispatch: {} # Validate the latest release without delivering a message.
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  notify:
+    if: >-
+      github.repository_id == '1504755017' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check published release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          def api(path, accept="application/vnd.github+json"):
+              return subprocess.check_output(["gh", "api", "repos/fovenq/svitlo-updates/releases/" + path,
+                                              "-H", "Accept: " + accept])
+          release = json.loads(api("latest"))
+          tag = release["tag_name"]
+          if os.environ["GITHUB_EVENT_NAME"] == "release" and tag != os.environ["EVENT_TAG"]:
+              raise SystemExit("Only the latest stable release can trigger a notification")
+          if not re.fullmatch(r"v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", tag):
+              raise SystemExit("Unexpected release tag")
+          assets = {a["name"]: a for a in release["assets"] if a["state"] == "uploaded"}
+          meta = assets["update.json"]
+          apk = assets["Svitlo-" + tag[1:] + ".apk"]
+          if not 0 < meta["size"] <= 32768:
+              raise SystemExit("Unexpected metadata size")
+          info = json.loads(api("assets/" + str(meta["id"]), "application/octet-stream"))
+          code = info["code"]
+          if (type(code) is not int or not 0 < code <= 2100000000 or info["version"] != tag[1:]
+                  or info["size"] != apk["size"] or not 0 < apk["size"] <= 67108864
+                  or not re.fullmatch("[0-9a-f]{64}", info["sha256"])
+                  or apk.get("digest") != "sha256:" + info["sha256"] or not isinstance(info["notes"], str)):
+              raise SystemExit("Release metadata and APK disagree")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("code=" + str(code), file=output)
+          PY
+      - name: Obtain a short-lived FCM token
+        id: auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: ${{ vars.SVITLO_WIF_PROVIDER }}
+          service_account: ${{ vars.SVITLO_FCM_ACCOUNT }}
+          project_id: ${{ vars.SVITLO_FIREBASE_PROJECT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/firebase.messaging
+          access_token_lifetime: 300s
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Send release signal (manual runs only validate)
+        env:
+          FCM_TOKEN: ${{ steps.auth.outputs.access_token }}
+          PROJECT: ${{ vars.SVITLO_FIREBASE_PROJECT }}
+          CODE: ${{ steps.release.outputs.code }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+          project = os.environ["PROJECT"]
+          if not re.fullmatch("[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
+              raise SystemExit("Invalid Firebase project")
+          test = os.environ["GITHUB_EVENT_NAME"] != "release"
+          payload = {"validate_only": test, "message": {
+              "topic": "svitlo-releases",
+              "data": {"type": "release", "code": os.environ["CODE"]},
+              "android": {"priority": "normal", "ttl": "86400s", "collapse_key": "svitlo-release"}
+          }}
+          request = urllib.request.Request("https://fcm.googleapis.com/v1/projects/" + project + "/messages:send",
+              data=json.dumps(payload).encode(), headers={"Content-Type": "application/json",
+              "Authorization": "Bearer " + os.environ["FCM_TOKEN"]})
+          with urllib.request.urlopen(request, timeout=30) as response:
+              print("FCM validation succeeded" if test else "FCM accepted the release signal")
+          PY
